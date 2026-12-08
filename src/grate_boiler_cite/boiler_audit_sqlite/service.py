@@ -4,6 +4,8 @@ import hashlib
 import json
 import sqlite3
 import threading
+import zlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -11,9 +13,11 @@ from typing import Iterable
 from grate_boiler_cite.boiler_audit_sqlite.contracts import (
     AuditStoreError,
     CommittedAdviceRecord,
+    JournalChunkRecord,
     PolicySnapshot,
     QuarantineLedgerRow,
     SessionCheckpoint,
+    SessionJournalState,
     SopDocumentRecord,
     SopStatus,
     StaleSessionVersionError,
@@ -145,7 +149,10 @@ class BoilerAuditSqliteStore:
                 bytes_consumed INTEGER NOT NULL,
                 chars_consumed INTEGER NOT NULL,
                 status TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                total_bytes_ingested INTEGER NOT NULL DEFAULT 0,
+                durable_byte_offset INTEGER NOT NULL DEFAULT 0,
+                open_frame_policy_version INTEGER
             )
             """,
             """
@@ -184,10 +191,60 @@ class BoilerAuditSqliteStore:
             """,
             "CREATE INDEX IF NOT EXISTS idx_quarantine_session ON quarantine_ledger(session_id)",
             "CREATE INDEX IF NOT EXISTS idx_advice_unit ON committed_advice(unit_id, committed_at)",
+            """
+            CREATE TABLE IF NOT EXISTS stream_chunk_journal (
+                session_id TEXT NOT NULL,
+                chunk_seq INTEGER NOT NULL,
+                byte_start INTEGER NOT NULL,
+                byte_end INTEGER NOT NULL,
+                payload BLOB NOT NULL,
+                crc32 INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, chunk_seq)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_journal_session ON stream_chunk_journal(session_id, chunk_seq)",
+            """
+            CREATE TABLE IF NOT EXISTS delivery_ledger (
+                session_id TEXT NOT NULL,
+                effect_kind TEXT NOT NULL,
+                effect_key TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, effect_kind, effect_key)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS session_sequences (
+                session_id TEXT NOT NULL,
+                sequence_name TEXT NOT NULL,
+                next_value INTEGER NOT NULL,
+                PRIMARY KEY (session_id, sequence_name)
+            )
+            """,
         )
         with self._lock:
             for stmt in ddl:
                 self._conn.execute(stmt)
+            self._migrate_schema_locked()
+
+    def _migrate_schema_locked(self) -> None:
+        """Add resume columns to pre-existing checkpoint tables created before resume support."""
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(stream_checkpoints)").fetchall()
+        }
+        if "total_bytes_ingested" not in existing:
+            self._conn.execute(
+                "ALTER TABLE stream_checkpoints ADD COLUMN total_bytes_ingested INTEGER NOT NULL DEFAULT 0"
+            )
+        if "durable_byte_offset" not in existing:
+            self._conn.execute(
+                "ALTER TABLE stream_checkpoints ADD COLUMN durable_byte_offset INTEGER NOT NULL DEFAULT 0"
+            )
+        if "open_frame_policy_version" not in existing:
+            self._conn.execute(
+                "ALTER TABLE stream_checkpoints ADD COLUMN open_frame_policy_version INTEGER"
+            )
 
     def _seed_initial_policy(self, docs: tuple[SopDocumentRecord, ...]) -> None:
         with self._lock:
@@ -467,6 +524,12 @@ class BoilerAuditSqliteStore:
             ).fetchone()
             if row is None:
                 return None
+            keys = row.keys()
+            open_frame = (
+                row["open_frame_policy_version"]
+                if "open_frame_policy_version" in keys
+                else None
+            )
             return SessionCheckpoint(
                 session_id=row["session_id"],
                 unit_id=row["unit_id"],
@@ -475,6 +538,23 @@ class BoilerAuditSqliteStore:
                 chars_consumed=int(row["chars_consumed"]),
                 status=row["status"],
                 updated_at=row["updated_at"],
+                open_frame_policy_version=None if open_frame is None else int(open_frame),
+            )
+
+    def set_open_frame_policy_version(
+        self,
+        session_id: str,
+        policy_version: int | None,
+    ) -> None:
+        """Record (or clear) the live policy version governing the currently open frame."""
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE stream_checkpoints
+                SET open_frame_policy_version = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (policy_version, _utc_now(), session_id),
             )
 
     def commit_advice_atomic(
@@ -717,6 +797,230 @@ class BoilerAuditSqliteStore:
                     """
                 ).fetchall()
         return {str(row["reason_code"]): int(row["cnt"]) for row in rows}
+
+    # ------------------------------------------------------------------
+    # Durable byte journal for restart resume
+    # ------------------------------------------------------------------
+
+    def get_journal_state(self, session_id: str) -> SessionJournalState | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS chunk_count,
+                       COALESCE(MAX(byte_end), 0) AS durable_bytes,
+                       COALESCE(MAX(crc32), NULL) AS last_crc
+                FROM stream_chunk_journal
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if row is None or int(row["chunk_count"]) == 0:
+                return None
+            return SessionJournalState(
+                session_id=session_id,
+                durable_bytes=int(row["durable_bytes"]),
+                chunk_count=int(row["chunk_count"]),
+                last_crc32=None if row["last_crc"] is None else int(row["last_crc"]),
+            )
+
+    def list_journal_chunks(self, session_id: str) -> list[JournalChunkRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT session_id, chunk_seq, byte_start, byte_end, payload, crc32, recorded_at
+                FROM stream_chunk_journal
+                WHERE session_id = ?
+                ORDER BY chunk_seq ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [
+            JournalChunkRecord(
+                session_id=row["session_id"],
+                chunk_seq=int(row["chunk_seq"]),
+                byte_start=int(row["byte_start"]),
+                byte_end=int(row["byte_end"]),
+                payload=bytes(row["payload"]),
+                crc32=int(row["crc32"]),
+                recorded_at=row["recorded_at"],
+            )
+            for row in rows
+        ]
+
+    def load_journal_bytes(self, session_id: str) -> bytes:
+        return b"".join(chunk.payload for chunk in self.list_journal_chunks(session_id))
+
+    def append_journal_chunk(
+        self,
+        *,
+        session_id: str,
+        byte_start: int,
+        payload: bytes,
+    ) -> JournalChunkRecord:
+        """Persist one contiguous byte segment; rejects gaps and overlapping conflicts."""
+        now = _utc_now()
+        with self._lock:
+            tail = self._conn.execute(
+                """
+                SELECT COALESCE(MAX(chunk_seq), -1) AS last_seq,
+                       COALESCE(MAX(byte_end), 0) AS durable_bytes
+                FROM stream_chunk_journal
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            last_seq = int(tail["last_seq"])
+            durable_bytes = int(tail["durable_bytes"])
+            if byte_start < durable_bytes:
+                raise AuditStoreError(
+                    f"journal append offset {byte_start} trails durable offset {durable_bytes} "
+                    f"for session '{session_id}'"
+                )
+            if byte_start > durable_bytes:
+                raise AuditStoreError(
+                    f"journal gap for session '{session_id}': next offset must be {durable_bytes}, "
+                    f"got {byte_start}"
+                )
+            next_seq = last_seq + 1
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            byte_end = byte_start + len(payload)
+            self._conn.execute(
+                """
+                INSERT INTO stream_chunk_journal (
+                    session_id, chunk_seq, byte_start, byte_end, payload, crc32, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, next_seq, byte_start, byte_end, payload, crc, now),
+            )
+            return JournalChunkRecord(
+                session_id=session_id,
+                chunk_seq=next_seq,
+                byte_start=byte_start,
+                byte_end=byte_end,
+                payload=payload,
+                crc32=crc,
+                recorded_at=now,
+            )
+
+    def journal_byte_at(self, session_id: str, offset: int, length: int) -> bytes | None:
+        """Return previously persisted bytes for an overlapping retry, or None beyond the tail."""
+        if length <= 0:
+            return b""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT payload, byte_start, byte_end
+                FROM stream_chunk_journal
+                WHERE session_id = ? AND byte_start < ? AND byte_end > ?
+                ORDER BY chunk_seq ASC
+                """,
+                (session_id, offset + length, offset),
+            ).fetchall()
+            if not rows:
+                return None
+            pieces = [
+                bytes(row["payload"])[
+                    max(0, offset - int(row["byte_start"])) : min(
+                        len(row["payload"]), offset + length - int(row["byte_start"])
+                    )
+                ]
+                for row in rows
+            ]
+            return b"".join(pieces)
+
+    def truncate_journal(self, session_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM stream_chunk_journal WHERE session_id = ?",
+                (session_id,),
+            )
+
+    def claim_delivery(self, session_id: str, effect_kind: str, effect_key: str) -> bool:
+        """Idempotency gate for side effects (e.g. quarantine rows) during replay.
+
+        Returns True when this effect has not been recorded before and is now claimed;
+        False when an identical effect was already durably delivered.
+        """
+        now = _utc_now()
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO delivery_ledger (
+                    session_id, effect_kind, effect_key, recorded_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (session_id, effect_kind, effect_key, now),
+            )
+            return cursor.rowcount > 0
+
+    def has_delivery(self, session_id: str, effect_kind: str, effect_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM delivery_ledger
+                WHERE session_id = ? AND effect_kind = ? AND effect_key = ?
+                """,
+                (session_id, effect_kind, effect_key),
+            ).fetchone()
+            return row is not None
+
+    def next_sequence(self, session_id: str, sequence_name: str) -> int:
+        """Allocate the next durable per-session sequence value (1-based, monotonic)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT next_value FROM session_sequences WHERE session_id = ? AND sequence_name = ?",
+                (session_id, sequence_name),
+            ).fetchone()
+            if row is None:
+                value = 1
+                self._conn.execute(
+                    "INSERT INTO session_sequences (session_id, sequence_name, next_value) VALUES (?, ?, ?)",
+                    (session_id, sequence_name, 2),
+                )
+                return value
+            value = int(row["next_value"])
+            self._conn.execute(
+                "UPDATE session_sequences SET next_value = ? WHERE session_id = ? AND sequence_name = ?",
+                (value + 1, session_id, sequence_name),
+            )
+            return value
+
+    def peek_sequence(self, session_id: str, sequence_name: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT next_value FROM session_sequences WHERE session_id = ? AND sequence_name = ?",
+                (session_id, sequence_name),
+            ).fetchone()
+            return 1 if row is None else int(row["next_value"])
+
+    def reset_sequence(self, session_id: str, sequence_name: str, next_value: int = 1) -> None:
+        """Rewind a per-session sequence so a replay re-allocates identical ordinals."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO session_sequences (session_id, sequence_name, next_value)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id, sequence_name) DO UPDATE SET next_value = excluded.next_value
+                """,
+                (session_id, sequence_name, max(1, int(next_value))),
+            )
+
+    def update_checkpoint_resume(
+        self,
+        session_id: str,
+        *,
+        total_bytes_ingested: int,
+        durable_byte_offset: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE stream_checkpoints
+                SET total_bytes_ingested = ?, durable_byte_offset = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (total_bytes_ingested, durable_byte_offset, _utc_now(), session_id),
+            )
 
     def _row_to_advice(self, row: sqlite3.Row, *, deduplicated: bool) -> CommittedAdviceRecord:
         return CommittedAdviceRecord(

@@ -71,6 +71,34 @@
 - `POST /api/v1/policy/revoke`：按乐观锁 `expected_version` 废止指定规程并递增全局策略版本；版本不匹配返回 `409`。
 - `POST /api/v1/policy/rollback`：按乐观锁 `expected_version` 回滚至指定历史策略版本快照；版本不匹配返回 `409`。
 - `POST /api/v1/sessions`：为指定炉排机组创建隔离流式会话并绑定当前 `policy_version`。
-- `POST /api/v1/sessions/{session_id}/chunks`：向会话喂入 UTF-8 文本或 Base64 字节分块（可选 `finalize: true`），返回本次早吐说明、核准建议单与隔离记录。
+- `POST /api/v1/sessions/{session_id}/chunks`：向会话喂入 UTF-8 文本或 Base64 字节分块（可选 `finalize: true`、`stage_adjustments: true` 与 `byte_offset`），返回本次早吐说明、核准建议单、隔离记录以及持久化续传水位 `resume`。
+- `POST /api/v1/sessions/{session_id}/resume`：进程重启后从 SQLite 持久字节日志回放重建会话解析状态，返回回放字节数、日志段数与聚合 CRC32。
+- `POST /api/v1/sessions/{session_id}/commit`：提交会话内暂存的调节帧。
 - `GET /api/v1/advice`：查询已落盘的可执行调节建议单台账（支持 `?unit=G1` 过滤）。
 - `GET /api/v1/quarantine`：查询异常片段隔离台账与按原因码聚合统计（支持 `?session_id=...` 过滤）。
+
+### 4.1 偏移寻址与重启续传契约
+
+每个分块可携带绝对字节偏移 `byte_offset`（缺省取当前持久水位）。服务端先将分块落盘至 `stream_chunk_journal`（含 `chunk_seq`、`byte_start/byte_end`、载荷与 CRC32），再驱动解析管线，回执中的 `resume` 块携带：
+
+| 字段 | 含义 |
+|---|---|
+| `requested_byte_offset` | 本次请求声明的起始偏移 |
+| `durable_byte_offset_before` / `durable_byte_offset` | 处理前后的持久化高水位 |
+| `skipped_prefix_bytes` | 与历史日志重叠且校验一致、被跳过的前缀字节数 |
+| `ingest_disposition` | `new` / `retry_deduped`（整段重试去重）/ `retry_partial`（重叠去重+新字节追加） |
+| `replayed` | 本次结果是否来自重启回放 |
+
+对账规则：
+
+- **重叠且字节一致**：幂等跳过，不重复入管线、不重复产出结果；
+- **同一偏移换内容**：返回 `409 CHUNK_CONTENT_CONFLICT`（携带双方 CRC32），日志保持不变；
+- **偏移越过持久水位（跳号）**：返回 `400 RANGE_GAP`（携带期望偏移与给定偏移），日志保持不变；
+- **重启续传**：`resume` 从零回放完整持久日志，经全新 UTF-8/词法/状态机重建，逐字节输入与整包输入产出严格一致；已确认的建议单按 `(unit,idempotency_key)` 幂等去重，隔离记录按每会话发生序号去重，均不重复落盘。
+
+### 4.2 半截引文与规程切换并发
+
+- 引文未闭合前不做规程裁决、不产生隔离记录；仅当闭合定界符到达或 `finalize` 触发 EOF 时才裁决（EOF 未闭合记 `TRUNCATED_EOF_FRAME`）。
+- 引文保持打开期间发生规程废止/回滚，会话检查点记录开帧时刻的**现行策略版本** `open_frame_policy_version`；该引文闭合时按此现行版快照裁决，而非会话最初绑定的旧版本。
+- 该开帧版本随检查点持久化，进程重启回放后仍生效；会话因策略切换进入 `stale_invalidated` 终态后拒绝新分块（`409`），但开帧版本与字节日志均保留，再次重启可完整重建。
+

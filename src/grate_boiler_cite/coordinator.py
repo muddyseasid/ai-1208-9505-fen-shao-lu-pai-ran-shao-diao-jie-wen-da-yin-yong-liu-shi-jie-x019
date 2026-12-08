@@ -24,16 +24,20 @@ from grate_boiler_cite.boiler_audit_sqlite import (
 from grate_boiler_cite.bracket_cite_lexer import (
     BracketCiteLexer,
     LexerConfig,
+    LexState,
 )
 from grate_boiler_cite.citation_answer_fsm import (
     CitationAnswerFsm,
     FsmConfig,
+    FsmState,
     ParsedEvent,
-    canonicalize_events,
 )
 from grate_boiler_cite.furnace_stream_hub import (
     BackpressureQuotaError,
     FurnaceStreamHub,
+    IntakeChunkResult,
+    SessionClosedError,
+    SessionLifecycleState,
     StreamHubConfig,
     StreamSessionDescriptor,
 )
@@ -45,6 +49,11 @@ from grate_boiler_cite.revoked_ref_quarantine import (
 from grate_boiler_cite.sop_revocation_guard import (
     SafetyBoundsConfig,
     SopRevocationGuard,
+)
+from grate_boiler_cite.stream_resume_journal import (
+    ResumeContentConflictError,
+    ResumeRangeGapError,
+    StreamResumeJournal,
 )
 
 
@@ -74,6 +83,7 @@ class _PipelineState:
     canonical_event_count: int = 0
     last_narrative_byte_end: int = -1
     last_narrative_char_end: int = -1
+    replaying: bool = False
 
 
 def _record_canonical(pipe: _PipelineState, events: list[ParsedEvent]) -> None:
@@ -153,8 +163,13 @@ class GrateBoilerCiteCoordinator:
         self._guard = SopRevocationGuard(self._store, self._safety_bounds)
         self._quarantine = RevokedRefQuarantineService(self._store)
         self._arbiter = AdviceCommitArbiter(self._store, self._guard, self._quarantine)
+        self._resume_journal = StreamResumeJournal(self._store)
         self._lock = threading.RLock()
         self._pipelines: dict[str, _PipelineState] = {}
+
+    @property
+    def resume_journal(self) -> StreamResumeJournal:
+        return self._resume_journal
 
     @property
     def store(self) -> BoilerAuditSqliteStore:
@@ -192,7 +207,22 @@ class GrateBoilerCiteCoordinator:
                 canonical_events=[] if retain_events else None,
             )
             self._arbiter.register_session(desc.session_id, desc.unit_id, desc.bound_policy_version)
+            self._store.update_checkpoint_resume(
+                desc.session_id,
+                total_bytes_ingested=0,
+                durable_byte_offset=0,
+            )
             return desc
+
+    def resume_session(
+        self,
+        session_id: str,
+        *,
+        replay_chunk_bytes: int = 4096,
+    ) -> dict[str, Any]:
+        """Rebuild an in-memory session from its durable byte journal after a restart."""
+        with self._lock:
+            return self._recover_session_locked(session_id, replay_chunk_bytes)
 
     def feed_chunk(
         self,
@@ -201,86 +231,104 @@ class GrateBoilerCiteCoordinator:
         *,
         finalize: bool = False,
         stage_adjustments: bool = False,
+        byte_offset: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            pipe = self._pipelines.get(session_id)
-            if pipe is None:
-                desc = self._hub.get_session(session_id)
-                pipe = _PipelineState(
-                    lexer=BracketCiteLexer(self._lexer_config),
-                    fsm=CitationAnswerFsm(self._fsm_config),
-                    retain_events=False,
-                    canonical_events=None,
-                )
-                self._pipelines[desc.session_id] = pipe
+            if session_id not in self._pipelines:
+                self._recover_session_locked(session_id)
 
+            # Reject ingestion up-front for finalized/invalidated/closed sessions so a failed
+            # send can never append bytes to the durable journal of a terminal session.
+            desc = self._hub.get_session(session_id)
+            if desc.state is not SessionLifecycleState.OPEN:
+                raise SessionClosedError(
+                    f"session '{session_id}' is in state '{desc.state.value}' and cannot accept new chunks"
+                )
+
+            raw = bytes(chunk)
+            durable_before = self._resume_journal.durable_offset(session_id)
+            if byte_offset is None:
+                byte_offset = durable_before
+            decision = self._resume_journal.ingest(session_id, byte_offset, raw)
+            effective_bytes = decision.accepted_payload
+
+            pipe = self._pipelines[session_id]
             quarantined_utf8: list[QuarantineEntry] = []
             try:
-                intake = self._hub.ingest_chunk(session_id, chunk)
+                intake = self._hub.ingest_chunk(session_id, effective_bytes)
             except BackpressureQuotaError as exc:
                 desc = self._hub.get_session(session_id)
-                self._quarantine.quarantine_fragment(
+                self._quarantine_quarantine(
                     session_id=desc.session_id,
                     unit_id=desc.unit_id,
                     policy_version=desc.bound_policy_version,
                     reason_code=QuarantineReasonCode.BUFFER_QUOTA_EXCEEDED,
                     byte_start=desc.total_bytes_ingested,
-                    byte_end=desc.total_bytes_ingested + len(chunk),
+                    byte_end=desc.total_bytes_ingested + len(effective_bytes),
                     char_start=desc.total_chars_assembled,
-                    snippet=f"chunk_bytes={len(chunk)}",
+                    snippet=f"chunk_bytes={len(effective_bytes)}",
                     detail=str(exc),
                 )
                 raise
 
-            all_chars = list(intake.batch.chars)
-            all_anomalies = list(intake.batch.anomalies)
-            if finalize:
-                fin_intake = self._hub.finalize_session(session_id)
-                all_chars.extend(fin_intake.batch.chars)
-                all_anomalies.extend(fin_intake.batch.anomalies)
+            self._store.update_checkpoint_resume(
+                session_id,
+                total_bytes_ingested=intake.total_bytes_ingested,
+                durable_byte_offset=decision.durable_offset_after,
+            )
 
-            tokens = pipe.lexer.feed(all_chars)
-            if finalize:
-                tokens.extend(pipe.lexer.finalize())
+            output = self._run_pipeline(
+                pipe=pipe,
+                intake=intake,
+                finalize=finalize,
+                stage_adjustments=stage_adjustments,
+                anomalies_sink=quarantined_utf8,
+            )
+            self._sync_open_frame_policy_locked(session_id)
+            output["resume"] = {
+                "requested_byte_offset": byte_offset,
+                "durable_byte_offset_before": decision.durable_offset_before,
+                "durable_byte_offset": decision.durable_offset_after,
+                "skipped_prefix_bytes": decision.skipped_prefix_bytes,
+                "ingest_disposition": decision.disposition.value,
+                "replayed": False,
+            }
+            return output
 
-            events = pipe.fsm.feed(tokens)
-            if finalize:
-                events.extend(pipe.fsm.finalize())
-            _record_canonical(pipe, events)
+    def _run_pipeline(
+        self,
+        *,
+        pipe: _PipelineState,
+        intake: IntakeChunkResult,
+        finalize: bool,
+        stage_adjustments: bool,
+        anomalies_sink: list[QuarantineEntry],
+    ) -> dict[str, Any]:
+        session_id = intake.session_id
+        all_chars = list(intake.batch.chars)
+        all_anomalies = list(intake.batch.anomalies)
+        if finalize:
+            fin_intake = self._hub.finalize_session(session_id)
+            all_chars.extend(fin_intake.batch.chars)
+            all_anomalies.extend(fin_intake.batch.anomalies)
 
-            decisions: list[ArbitratedDecision] = []
-            anomaly_idx = 0
-            for event in events:
-                ev_byte_end = getattr(event, "byte_end", 0)
-                while anomaly_idx < len(all_anomalies) and all_anomalies[anomaly_idx].byte_end <= ev_byte_end:
-                    anomaly = all_anomalies[anomaly_idx]
-                    anomaly_idx += 1
-                    entry = self._quarantine.quarantine_fragment(
-                        session_id=intake.session_id,
-                        unit_id=intake.unit_id,
-                        policy_version=intake.bound_policy_version,
-                        reason_code=QuarantineReasonCode.INVALID_UTF8_SEQUENCE,
-                        byte_start=anomaly.byte_start,
-                        byte_end=anomaly.byte_end,
-                        char_start=anomaly.char_offset,
-                        snippet=f"0x{anomaly.raw_hex}",
-                        detail=f"{anomaly.kind.value}: {anomaly.detail}",
-                    )
-                    quarantined_utf8.append(entry)
-                decisions.extend(
-                    self._arbiter.arbitrate_events(
-                        session_id=intake.session_id,
-                        unit_id=intake.unit_id,
-                        bound_policy_version=intake.bound_policy_version,
-                        events=(event,),
-                        stage_adjustments=stage_adjustments,
-                    )
-                )
+        tokens = pipe.lexer.feed(all_chars)
+        if finalize:
+            tokens.extend(pipe.lexer.finalize())
 
-            while anomaly_idx < len(all_anomalies):
+        events = pipe.fsm.feed(tokens)
+        if finalize:
+            events.extend(pipe.fsm.finalize())
+        _record_canonical(pipe, events)
+
+        decisions: list[ArbitratedDecision] = []
+        anomaly_idx = 0
+        for event in events:
+            ev_byte_end = getattr(event, "byte_end", 0)
+            while anomaly_idx < len(all_anomalies) and all_anomalies[anomaly_idx].byte_end <= ev_byte_end:
                 anomaly = all_anomalies[anomaly_idx]
                 anomaly_idx += 1
-                entry = self._quarantine.quarantine_fragment(
+                entry = self._quarantine_quarantine(
                     session_id=intake.session_id,
                     unit_id=intake.unit_id,
                     policy_version=intake.bound_policy_version,
@@ -291,17 +339,196 @@ class GrateBoilerCiteCoordinator:
                     snippet=f"0x{anomaly.raw_hex}",
                     detail=f"{anomaly.kind.value}: {anomaly.detail}",
                 )
-                quarantined_utf8.append(entry)
-
-            if finalize and not stage_adjustments:
-                decisions.extend(self._arbiter.commit_staged(intake.session_id))
-
-            return self._format_step_output(
-                session_id=intake.session_id,
-                decisions=decisions,
-                utf8_quarantined=quarantined_utf8,
-                pipe=pipe,
+                if entry is not None:
+                    anomalies_sink.append(entry)
+            decisions.extend(
+                self._arbiter.arbitrate_events(
+                    session_id=intake.session_id,
+                    unit_id=intake.unit_id,
+                    bound_policy_version=intake.bound_policy_version,
+                    events=(event,),
+                    stage_adjustments=stage_adjustments,
+                )
             )
+
+        while anomaly_idx < len(all_anomalies):
+            anomaly = all_anomalies[anomaly_idx]
+            anomaly_idx += 1
+            entry = self._quarantine_quarantine(
+                session_id=intake.session_id,
+                unit_id=intake.unit_id,
+                policy_version=intake.bound_policy_version,
+                reason_code=QuarantineReasonCode.INVALID_UTF8_SEQUENCE,
+                byte_start=anomaly.byte_start,
+                byte_end=anomaly.byte_end,
+                char_start=anomaly.char_offset,
+                snippet=f"0x{anomaly.raw_hex}",
+                detail=f"{anomaly.kind.value}: {anomaly.detail}",
+            )
+            if entry is not None:
+                anomalies_sink.append(entry)
+
+        if finalize and not stage_adjustments:
+            decisions.extend(self._arbiter.commit_staged(intake.session_id))
+
+        return self._format_step_output(
+            session_id=intake.session_id,
+            decisions=decisions,
+            utf8_quarantined=anomalies_sink,
+            pipe=pipe,
+        )
+
+    def _recover_session_locked(
+        self,
+        session_id: str,
+        replay_chunk_bytes: int = 4096,
+    ) -> dict[str, Any]:
+        checkpoint = self._store.get_checkpoint(session_id)
+        if checkpoint is None:
+            from grate_boiler_cite.furnace_stream_hub import SessionNotFoundError
+
+            raise SessionNotFoundError(f"session '{session_id}' does not exist")
+        unit_id = checkpoint.unit_id
+        bound_policy_version = checkpoint.bound_policy_version
+        # The durable open-frame override survives restarts; it is restored only if the
+        # replayed parser still has an unclosed citation when replay completes.
+        durable_open_frame_policy = checkpoint.open_frame_policy_version
+
+        # Recreate the live hub slot without overwriting the durable policy binding.
+        desc = self._hub.reopen_session(
+            session_id=session_id,
+            unit_id=unit_id,
+            bound_policy_version=bound_policy_version,
+        )
+        pipe = _PipelineState(
+            lexer=BracketCiteLexer(self._lexer_config),
+            fsm=CitationAnswerFsm(self._fsm_config),
+            retain_events=False,
+            canonical_events=None,
+            replaying=True,
+        )
+        self._pipelines[session_id] = pipe
+        self._arbiter.register_session(session_id, unit_id, bound_policy_version)
+        self._arbiter.reset_session_counters(session_id)
+        self._quarantine.begin_replay(session_id)
+
+        # Replay the FULL durable journal from byte zero through a fresh assembler so the
+        # reconstructed byte/char coordinate system matches the original stream exactly.
+        # Durable side effects (advice, quarantine) are suppressed by idempotency gates.
+        payload, journal_chunks, crc = self._resume_journal.load_replay_bytes(session_id)
+        step = max(1, int(replay_chunk_bytes))
+        replay_quarantine: list[QuarantineEntry] = []
+        if payload:
+            for start in range(0, len(payload), step):
+                intake = self._hub.replay_chunk(
+                    session_id, payload[start : start + step]
+                )
+                self._run_pipeline(
+                    pipe=pipe,
+                    intake=intake,
+                    finalize=False,
+                    stage_adjustments=False,
+                    anomalies_sink=replay_quarantine,
+                )
+        self._hub.sync_replay_counters(session_id)
+        self._store.update_checkpoint_resume(
+            session_id,
+            total_bytes_ingested=len(payload),
+            durable_byte_offset=len(payload),
+        )
+        self._quarantine.end_replay(session_id)
+        pipe.replaying = False
+
+        # Restore the durable open-frame policy override only when the replayed parser still
+        # has an unclosed citation; otherwise the switch no longer has an open frame to govern.
+        still_open_cite = (
+            pipe.lexer.state is LexState.IN_CITE
+            or pipe.fsm.state is FsmState.COLLECTING_CITE
+        )
+        if still_open_cite and durable_open_frame_policy is not None:
+            self._arbiter.set_open_frame_policy_version(
+                session_id, durable_open_frame_policy
+            )
+            self._store.set_open_frame_policy_version(
+                session_id, durable_open_frame_policy
+            )
+        else:
+            self._arbiter.set_open_frame_policy_version(session_id, None)
+            self._store.set_open_frame_policy_version(session_id, None)
+
+        summary = self._arbiter.get_session_summary(session_id)
+        return {
+            "session": desc.to_dict(),
+            "replayed_bytes": len(payload),
+            "replayed_journal_chunks": journal_chunks,
+            "journal_crc32": crc,
+            "durable_byte_offset": len(payload),
+            "arbiter": None if summary is None else summary.to_dict(),
+        }
+
+    def _quarantine_quarantine(
+        self,
+        *,
+        session_id: str,
+        unit_id: str,
+        policy_version: int,
+        reason_code: QuarantineReasonCode,
+        byte_start: int,
+        byte_end: int,
+        char_start: int,
+        snippet: str,
+        detail: str,
+    ) -> QuarantineEntry | None:
+        """Register a quarantine row; None means replay idempotency suppressed the side effect."""
+        return self._quarantine.quarantine_fragment(
+            session_id=session_id,
+            unit_id=unit_id,
+            policy_version=policy_version,
+            reason_code=reason_code,
+            byte_start=byte_start,
+            byte_end=byte_end,
+            char_start=char_start,
+            snippet=snippet,
+            detail=detail,
+        )
+
+    def _capture_open_frame_policy_locked(self, live_policy_version: int) -> None:
+        """On a policy switch, pin the live version for sessions whose citation is still open.
+
+        A citation that has not yet closed when the SOP catalog changes must be adjudicated
+        under the current (new) policy version when its closing delimiter eventually arrives.
+        """
+        for sid, pipe in self._pipelines.items():
+            in_cite = (
+                pipe.lexer.state is LexState.IN_CITE
+                or pipe.fsm.state is FsmState.COLLECTING_CITE
+            )
+            if in_cite and self._arbiter.get_open_frame_policy_version(sid) is None:
+                self._arbiter.set_open_frame_policy_version(sid, live_policy_version)
+                self._store.set_open_frame_policy_version(sid, live_policy_version)
+
+    def _sync_open_frame_policy_locked(self, session_id: str) -> None:
+        """Align the durable open-frame policy column with the arbiter and parser state."""
+        pipe = self._pipelines.get(session_id)
+        if pipe is None or pipe.replaying:
+            return
+        # A session that is stale-invalidated (or closed) in the durable checkpoint can no
+        # longer mutate its open-frame pin; it must survive for a later reopen even if this
+        # ingestion attempt fails before parsing.
+        checkpoint = self._store.get_checkpoint(session_id)
+        if checkpoint is not None and checkpoint.status != "open":
+            return
+        in_cite = (
+            pipe.lexer.state is LexState.IN_CITE
+            or pipe.fsm.state is FsmState.COLLECTING_CITE
+        )
+        arb_ver = self._arbiter.get_open_frame_policy_version(session_id)
+        if not in_cite:
+            # Frame closed: the arbiter already consumed the override; clear the durable pin.
+            self._store.set_open_frame_policy_version(session_id, None)
+            return
+        # Frame still open: persist whichever override the arbiter holds (may stay None).
+        self._store.set_open_frame_policy_version(session_id, arb_ver)
 
     def commit_staged(self, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -332,6 +559,8 @@ class GrateBoilerCiteCoordinator:
     ) -> dict[str, Any]:
         with self._lock:
             snapshot = self._store.revoke_sop(expected_version, doc_id, revision, reason)
+            # Pin the live version for open citations BEFORE invalidation resets parser state.
+            self._capture_open_frame_policy_locked(snapshot.policy_version)
             stale_ids = self._hub.invalidate_stale_sessions(snapshot.policy_version)
             evicted: list[dict[str, Any]] = []
             for sid in list(self._pipelines):
@@ -351,6 +580,8 @@ class GrateBoilerCiteCoordinator:
     ) -> dict[str, Any]:
         with self._lock:
             snapshot = self._store.rollback_policy(expected_version, target_version, note=note)
+            # Pin the live version for open citations BEFORE invalidation resets parser state.
+            self._capture_open_frame_policy_locked(snapshot.policy_version)
             stale_ids = self._hub.invalidate_stale_sessions(snapshot.policy_version)
             evicted: list[dict[str, Any]] = []
             for sid in list(self._pipelines):

@@ -21,6 +21,7 @@
 - `src/grate_boiler_cite/sop_revocation_guard/`：规程修订有效性、废止黑名单优先级与烟温氧量红线校核
 - `src/grate_boiler_cite/revoked_ref_quarantine/`：异常片段分级隔离、游标恢复与持久化登记
 - `src/grate_boiler_cite/furnace_stream_hub/`：炉排机组会话隔离、有界流式缓冲区与内存配额背压
+- `src/grate_boiler_cite/stream_resume_journal/`：偏移寻址持久字节日志、重试对账（去重/冲突/跳号）与重启回放重建
 - `src/grate_boiler_cite/advice_commit_arbiter/`：说明早吐与调节动作缓冲核准、版本一致性与幂等落盘裁决
 - `src/grate_boiler_cite/coordinator.py`：端到端流式管线编排、随机切分对拍与基准评测入口
 - `src/grate_boiler_cite/cli.py` / `http_api.py`：标准库命令行工具与 `ThreadingHTTPServer` HTTP 接口

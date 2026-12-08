@@ -57,6 +57,18 @@ class RevokedRefQuarantineService:
         self._memory_entries: list[QuarantineEntry] = []
         self._resync_state: dict[str, ResyncRecord] = {}
         self._next_local_id = 1
+        self._replay_sessions: set[str] = set()
+
+    def begin_replay(self, session_id: str) -> None:
+        """Mark a session as replaying; quarantine ordinals restart from 1 to match originals."""
+        with self._lock:
+            self._replay_sessions.add(session_id)
+            if self._store is not None:
+                self._store.reset_sequence(session_id, "quarantine_ordinal", 1)
+
+    def end_replay(self, session_id: str) -> None:
+        with self._lock:
+            self._replay_sessions.discard(session_id)
 
     def severity_for(self, reason: QuarantineReasonCode | str) -> QuarantineSeverity:
         code = _coerce_reason(reason)
@@ -74,7 +86,7 @@ class RevokedRefQuarantineService:
         char_start: int,
         snippet: str,
         detail: str,
-    ) -> QuarantineEntry:
+    ) -> QuarantineEntry | None:
         code = _coerce_reason(reason_code)
         severity = self.severity_for(code)
         safe_snippet = sanitize_snippet(snippet)
@@ -84,6 +96,14 @@ class RevokedRefQuarantineService:
 
         with self._lock:
             if self._store is not None:
+                # Durable idempotency gate keyed by a per-session occurrence ordinal.
+                # Original processing allocates monotonic ordinals; a restart replay rewinds
+                # the ordinal sequence and re-allocates them in identical stream order, so the
+                # same fragment always maps to the same key and is never recorded twice.
+                ordinal = self._store.next_sequence(session_id, "quarantine_ordinal")
+                effect_key = f"{code.value}#{ordinal:010d}"
+                if not self._store.claim_delivery(session_id, "quarantine", effect_key):
+                    return None
                 row: QuarantineLedgerRow = self._store.append_quarantine(
                     session_id=session_id,
                     unit_id=unit_id,

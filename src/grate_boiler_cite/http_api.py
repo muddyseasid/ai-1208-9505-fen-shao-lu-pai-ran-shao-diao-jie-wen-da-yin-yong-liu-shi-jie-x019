@@ -18,6 +18,10 @@ from grate_boiler_cite.furnace_stream_hub import (
     SessionClosedError,
     SessionNotFoundError,
 )
+from grate_boiler_cite.stream_resume_journal import (
+    ResumeContentConflictError,
+    ResumeRangeGapError,
+)
 
 ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness, policy version, and buffer telemetry"},
@@ -26,7 +30,8 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/policy/revoke", "summary": "Revoke an SOP revision with optimistic locking"},
     {"method": "POST", "path": "/api/v1/policy/rollback", "summary": "Rollback SOP catalog to a historical snapshot"},
     {"method": "POST", "path": "/api/v1/sessions", "summary": "Open a boiler unit streaming QA session"},
-    {"method": "POST", "path": "/api/v1/sessions/{session_id}/chunks", "summary": "Ingest UTF-8 or base64 stream chunk"},
+    {"method": "POST", "path": "/api/v1/sessions/{session_id}/chunks", "summary": "Ingest offset-addressed UTF-8 or base64 stream chunk"},
+    {"method": "POST", "path": "/api/v1/sessions/{session_id}/resume", "summary": "Replay the durable journal to rebuild session state after a restart"},
     {"method": "POST", "path": "/api/v1/sessions/{session_id}/commit", "summary": "Commit staged adjustments for session"},
     {"method": "GET", "path": "/api/v1/advice", "summary": "List committed executable adjustment advice sheets"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "List quarantined fragments and reason aggregates"},
@@ -127,13 +132,23 @@ def _make_handler(coordinator: GrateBoilerCiteCoordinator) -> type[BaseHTTPReque
                         raw_bytes = str(body["text"]).encode("utf-8")
                     else:
                         raw_bytes = b""
+                    offset_raw = body.get("byte_offset")
+                    byte_offset = None if offset_raw is None else int(offset_raw)
                     result = coordinator.feed_chunk(
                         sid,
                         raw_bytes,
                         finalize=bool(body.get("finalize", False)),
                         stage_adjustments=bool(body.get("stage_adjustments", False)),
+                        byte_offset=byte_offset,
                     )
                     self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if len(parts) == 5 and parts[:3] == ["api", "v1", "sessions"] and parts[4] == "resume":
+                    sid = parts[3]
+                    replay_step = int(body.get("replay_chunk_bytes", 4096)) if body else 4096
+                    result = coordinator.resume_session(sid, replay_chunk_bytes=replay_step)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "recovery": result})
                     return
 
                 if len(parts) == 5 and parts[:3] == ["api", "v1", "sessions"] and parts[4] == "commit":
@@ -163,6 +178,29 @@ def _make_handler(coordinator: GrateBoilerCiteCoordinator) -> type[BaseHTTPReque
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {"ok": False, "error_code": "BUFFER_QUOTA_EXCEEDED", "error": str(exc)},
+                )
+            except ResumeContentConflictError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "error_code": "CHUNK_CONTENT_CONFLICT",
+                        "byte_offset": exc.offset,
+                        "expected_crc32": exc.expected_crc32,
+                        "actual_crc32": exc.actual_crc32,
+                        "error": str(exc),
+                    },
+                )
+            except ResumeRangeGapError as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "ok": False,
+                        "error_code": "RANGE_GAP",
+                        "expected_byte_offset": exc.expected_offset,
+                        "given_byte_offset": exc.given_offset,
+                        "error": str(exc),
+                    },
                 )
             except SessionNotFoundError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})

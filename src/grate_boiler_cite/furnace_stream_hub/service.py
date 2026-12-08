@@ -96,6 +96,7 @@ class _SessionSlot:
     ring: BoundedByteRing
     assembler: IncrementalUtf8Assembler
     total_bytes_ingested: int = 0
+    total_chars_assembled: int = 0
 
 
 class FurnaceStreamHub:
@@ -160,6 +161,113 @@ class FurnaceStreamHub:
                 status="open",
             )
             return self._describe_slot(slot)
+
+    def reopen_session(
+        self,
+        *,
+        session_id: str,
+        unit_id: str,
+        bound_policy_version: int,
+    ) -> StreamSessionDescriptor:
+        """Recreate an in-memory session slot from a durable checkpoint after a restart.
+
+        The policy binding recorded when the session first opened is preserved. The ring and
+        UTF-8 assembler start empty; the full durable journal is then replayed from byte zero
+        so all byte/char offsets are reconstructed identically to the original stream.
+        """
+        with self._lock:
+            existing = self._sessions.get(session_id)
+            if existing is not None:
+                return self._describe_slot(existing)
+            checkpoint = self._store.get_checkpoint(session_id)
+            # Preserve a durable stale/closed lifecycle state across restart rather than
+            # silently reopening a session that was invalidated by a policy switch. The
+            # checkpoint may carry the legacy "stale_invalidated" marker used at invalidation.
+            lifecycle = SessionLifecycleState.OPEN
+            if checkpoint is not None:
+                raw_status = checkpoint.status
+                if raw_status == "stale_invalidated":
+                    lifecycle = SessionLifecycleState.INVALIDATED
+                elif raw_status in {state.value for state in SessionLifecycleState}:
+                    lifecycle = SessionLifecycleState(raw_status)
+            slot = _SessionSlot(
+                session_id=session_id,
+                unit_id=unit_id,
+                bound_policy_version=bound_policy_version,
+                state=lifecycle,
+                ring=BoundedByteRing(
+                    max_bytes=self._config.max_session_buffer_bytes,
+                    compact_threshold=self._config.compact_threshold_bytes,
+                ),
+                assembler=IncrementalUtf8Assembler(
+                    Utf8AssemblerConfig(strip_leading_bom=self._config.strip_leading_bom)
+                ),
+            )
+            self._sessions[session_id] = slot
+            self._store.upsert_checkpoint(
+                session_id=session_id,
+                unit_id=unit_id,
+                bound_policy_version=bound_policy_version,
+                bytes_consumed=0,
+                chars_consumed=0,
+                status=checkpoint.status if checkpoint is not None else lifecycle.value,
+            )
+            return self._describe_slot(slot)
+
+    def replay_chunk(
+        self,
+        session_id: str,
+        chunk: bytes | bytearray | memoryview,
+    ) -> IntakeChunkResult:
+        """Feed replayed journal bytes through a fresh assembler to rebuild exact offsets."""
+        with self._lock:
+            slot = self._require_slot(session_id)
+            if slot.state is SessionLifecycleState.CLOSED:
+                raise SessionClosedError(f"session '{session_id}' is closed")
+            raw = bytes(chunk)
+            if raw:
+                slot.ring.push(raw)
+            drained, compacted = slot.ring.drain()
+            batch = (
+                slot.assembler.feed(drained)
+                if drained
+                else AssemblerBatch(
+                    text="",
+                    chars=(),
+                    anomalies=(),
+                    bom_stripped=False,
+                    bytes_consumed=0,
+                    pending_bytes=slot.assembler.pending_bytes,
+                )
+            )
+            # Replay must not overwrite the durable lifecycle state (e.g. stale_invalidated).
+            checkpoint = self._store.get_checkpoint(session_id)
+            durable_status = checkpoint.status if checkpoint is not None else slot.state.value
+            self._store.upsert_checkpoint(
+                session_id=slot.session_id,
+                unit_id=slot.unit_id,
+                bound_policy_version=slot.bound_policy_version,
+                bytes_consumed=slot.assembler.byte_offset,
+                chars_consumed=slot.assembler.char_offset,
+                status=durable_status,
+            )
+            return IntakeChunkResult(
+                session_id=slot.session_id,
+                unit_id=slot.unit_id,
+                bound_policy_version=slot.bound_policy_version,
+                batch=batch,
+                buffered_bytes_after=slot.ring.unread_bytes,
+                total_bytes_ingested=slot.total_bytes_ingested,
+                compacted=compacted,
+            )
+
+    def sync_replay_counters(self, session_id: str) -> tuple[int, int]:
+        """Align durable ingestion counters with a freshly replayed assembler."""
+        with self._lock:
+            slot = self._require_slot(session_id)
+            slot.total_bytes_ingested = slot.assembler.byte_offset
+            slot.total_chars_assembled = slot.assembler.char_offset
+            return slot.total_bytes_ingested, slot.total_chars_assembled
 
     def push_raw(self, session_id: str, chunk: bytes | bytearray | memoryview) -> int:
         view = memoryview(chunk)

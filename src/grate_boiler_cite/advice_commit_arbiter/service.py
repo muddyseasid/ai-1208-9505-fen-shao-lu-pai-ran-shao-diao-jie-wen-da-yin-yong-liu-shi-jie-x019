@@ -37,6 +37,9 @@ class _SessionLedger:
     deduplicated_count: int = 0
     quarantined_count: int = 0
     stale_blocked: bool = False
+    # Live policy version governing a frame that stayed open across a chunk boundary or
+    # restart while policy switches occurred; None means no open-frame override is active.
+    open_frame_policy_version: int | None = None
 
 
 class AdviceCommitArbiter:
@@ -141,6 +144,8 @@ class AdviceCommitArbiter:
                         f"active policy v{live_policy_version}"
                     ),
                 )
+                if entry is None:
+                    continue
                 ledger.quarantined_count += 1
                 decisions.append(
                     ArbitratedDecision(
@@ -158,6 +163,62 @@ class AdviceCommitArbiter:
         with self._lock:
             ledger = self._sessions.get(session_id)
             return None if ledger is None else self._summarize(ledger)
+
+    def set_open_frame_policy_version(
+        self,
+        session_id: str,
+        policy_version: int | None,
+    ) -> None:
+        """Pin the live policy version that governs the frame currently open for this session."""
+        with self._lock:
+            ledger = self._sessions.get(session_id)
+            if ledger is not None:
+                ledger.open_frame_policy_version = policy_version
+
+    def get_open_frame_policy_version(self, session_id: str) -> int | None:
+        with self._lock:
+            ledger = self._sessions.get(session_id)
+            return None if ledger is None else ledger.open_frame_policy_version
+
+    def rebuild_session_counters(
+        self,
+        session_id: str,
+        unit_id: str,
+        bound_policy_version: int,
+    ) -> SessionArbiterSummary:
+        """Recreate an in-memory ledger from durable ledgers after a process restart."""
+        with self._lock:
+            session_advice = [
+                row
+                for row in self._store.list_committed_advice(unit_id=None, limit=100000)
+                if row.session_id == session_id
+            ]
+            committed_here = sum(1 for row in session_advice if not row.deduplicated)
+            deduplicated_here = sum(1 for row in session_advice if row.deduplicated)
+            quarantined_here = len(self._store.list_quarantine(session_id=session_id, limit=100000))
+            ledger = _SessionLedger(
+                session_id=session_id,
+                unit_id=unit_id,
+                bound_policy_version=bound_policy_version,
+                committed_count=committed_here,
+                deduplicated_count=deduplicated_here,
+                quarantined_count=quarantined_here,
+            )
+            self._sessions[session_id] = ledger
+            return self._summarize(ledger)
+
+    def reset_session_counters(self, session_id: str) -> None:
+        """Zero in-memory counters for a replay so post-replay totals do not double-count."""
+        with self._lock:
+            ledger = self._sessions.get(session_id)
+            if ledger is None:
+                return
+            ledger.committed_count = 0
+            ledger.deduplicated_count = 0
+            ledger.quarantined_count = 0
+            ledger.early_emitted_chars = 0
+            ledger.stale_blocked = False
+            ledger.staged_adjustments.clear()
 
     def _handle_narrative(
         self,
@@ -179,10 +240,19 @@ class AdviceCommitArbiter:
         ledger: _SessionLedger,
         event: CitationFrame,
     ) -> ArbitratedDecision:
+        # A citation that remained unclosed across a policy switch is adjudicated under the
+        # live policy version captured when its open frame was observed, not the session's
+        # original bound version.
+        effective_version = (
+            ledger.open_frame_policy_version
+            if ledger.open_frame_policy_version is not None
+            else ledger.bound_policy_version
+        )
+        ledger.open_frame_policy_version = None
         outcome = self._guard.verify_citation(
             event.doc_id,
             event.revision,
-            policy_version=ledger.bound_policy_version,
+            policy_version=effective_version,
         )
         if outcome.is_revoked:
             entry = self._quarantine.quarantine_fragment(
@@ -196,6 +266,17 @@ class AdviceCommitArbiter:
                 snippet=f"[[cite:{event.citation_key()}|{event.clause_ref}]]",
                 detail=f"inline citation targets revoked SOP {event.citation_key()}: {outcome.reason}",
             )
+            if entry is None:
+                return ArbitratedDecision(
+                    action=ArbiterActionKind.QUARANTINE_REJECTED,
+                    session_id=ledger.session_id,
+                    unit_id=ledger.unit_id,
+                    policy_version=ledger.bound_policy_version,
+                    citation_key=event.citation_key(),
+                    citation_active=False,
+                    quarantine=None,
+                    detail="revoked citation already recorded (replay deduplicated)",
+                )
             ledger.quarantined_count += 1
             return ArbitratedDecision(
                 action=ArbiterActionKind.QUARANTINE_REJECTED,
@@ -219,6 +300,17 @@ class AdviceCommitArbiter:
                 snippet=f"[[cite:{event.citation_key()}|{event.clause_ref}]]",
                 detail=outcome.reason,
             )
+            if entry is None:
+                return ArbitratedDecision(
+                    action=ArbiterActionKind.QUARANTINE_REJECTED,
+                    session_id=ledger.session_id,
+                    unit_id=ledger.unit_id,
+                    policy_version=ledger.bound_policy_version,
+                    citation_key=event.citation_key(),
+                    citation_active=False,
+                    quarantine=None,
+                    detail="unknown citation already recorded (replay deduplicated)",
+                )
             ledger.quarantined_count += 1
             return ArbitratedDecision(
                 action=ArbiterActionKind.QUARANTINE_REJECTED,
@@ -260,14 +352,18 @@ class AdviceCommitArbiter:
                     f"frame targeted unit '{frame.unit}'"
                 ),
             )
-            ledger.quarantined_count += 1
+            if entry is not None:
+                ledger.quarantined_count += 1
             return ArbitratedDecision(
                 action=ArbiterActionKind.QUARANTINE_REJECTED,
                 session_id=ledger.session_id,
                 unit_id=ledger.unit_id,
                 policy_version=ledger.bound_policy_version,
                 quarantine=entry,
-                detail=entry.detail,
+                detail=(
+                    entry.detail if entry is not None
+                    else "unit isolation violation already recorded (replay deduplicated)"
+                ),
             )
 
         report = self._guard.verify_adjustment(
@@ -295,7 +391,8 @@ class AdviceCommitArbiter:
                 snippet=frame.raw_snippet,
                 detail=report.detail,
             )
-            ledger.quarantined_count += 1
+            if entry is not None:
+                ledger.quarantined_count += 1
             return ArbitratedDecision(
                 action=ArbiterActionKind.QUARANTINE_REJECTED,
                 session_id=ledger.session_id,
@@ -332,7 +429,8 @@ class AdviceCommitArbiter:
                 snippet=frame.raw_snippet,
                 detail=str(exc),
             )
-            ledger.quarantined_count += 1
+            if entry is not None:
+                ledger.quarantined_count += 1
             return ArbitratedDecision(
                 action=ArbiterActionKind.QUARANTINE_REJECTED,
                 session_id=ledger.session_id,
@@ -353,7 +451,8 @@ class AdviceCommitArbiter:
                 snippet=frame.raw_snippet,
                 detail=str(exc),
             )
-            ledger.quarantined_count += 1
+            if entry is not None:
+                ledger.quarantined_count += 1
             return ArbitratedDecision(
                 action=ArbiterActionKind.QUARANTINE_REJECTED,
                 session_id=ledger.session_id,
@@ -400,7 +499,8 @@ class AdviceCommitArbiter:
             snippet=event.snippet,
             detail=event.detail,
         )
-        ledger.quarantined_count += 1
+        if entry is not None:
+            ledger.quarantined_count += 1
         return ArbitratedDecision(
             action=ArbiterActionKind.QUARANTINE_REJECTED,
             session_id=ledger.session_id,

@@ -122,6 +122,7 @@ class SessionCheckpoint:
     chars_consumed: int
     status: str
     updated_at: str
+    open_frame_policy_version: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -132,7 +133,35 @@ class SessionCheckpoint:
             "chars_consumed": self.chars_consumed,
             "status": self.status,
             "updated_at": self.updated_at,
+            "open_frame_policy_version": self.open_frame_policy_version,
         }
+
+
+@dataclass(frozen=True)
+class JournalChunkRecord:
+    """One durably persisted byte segment of a session's resume journal."""
+
+    session_id: str
+    chunk_seq: int
+    byte_start: int
+    byte_end: int
+    payload: bytes
+    crc32: int
+    recorded_at: str
+
+    @property
+    def length(self) -> int:
+        return self.byte_end - self.byte_start
+
+
+@dataclass(frozen=True)
+class SessionJournalState:
+    """Durable high-water marks used by restart resume and offset retries."""
+
+    session_id: str
+    durable_bytes: int
+    chunk_count: int
+    last_crc32: int | None
 
 
 @dataclass(frozen=True)
